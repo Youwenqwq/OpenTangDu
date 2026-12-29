@@ -130,7 +130,14 @@ func (d *SerialDevice) writeBytesLocked(data []byte, byteDelay time.Duration) er
 			return err
 		}
 		if byteDelay > 0 {
-			time.Sleep(byteDelay)
+			if byteDelay < time.Millisecond {
+				// Windows time.Sleep rounds up to ~15.6ms; spin for sub-ms UART pacing.
+				until := time.Now().Add(byteDelay)
+				for time.Now().Before(until) {
+				}
+			} else {
+				time.Sleep(byteDelay)
+			}
 		}
 	}
 	return nil
@@ -332,7 +339,7 @@ func (d *SerialDevice) WriteMem(seg, off uint16, data []byte) error {
 		if err := d.writeBytesLocked(cmd[:8], 1*time.Millisecond); err != nil {
 			return err
 		}
-		if err := d.writeBytesLocked(cmd[8:], 0); err != nil {
+		if err := d.writeBytesLocked(cmd[8:], 500*time.Microsecond); err != nil {
 			return err
 		}
 		resp, err := d.readUntilLocked(7, 300*time.Millisecond)
