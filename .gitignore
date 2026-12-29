@@ -1,0 +1,5 @@
+*.exe
+*.bin
+*.hex
+*.log
+.DS_Store
