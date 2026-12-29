@@ -177,7 +177,28 @@ func (d *SerialDevice) readUntilLocked(wantBytes int, timeout time.Duration) ([]
 	return out, nil
 }
 
-// Handshake performs the Tangdu FPGA *P# unlock (if needed) and verifies the monitor prompt.
+// unlockIOBusLocked performs the TDX-PITE CPLD I/O-bus unlock handshake on ports
+// 0740H..074AH (matching TDX-PITE.exe at 0x459380..0x4597b0). Without this post-RESET
+// sequence, external IOY0..IOY3 chip selects (8255, ADC0809, 8254) remain gated off.
+func (d *SerialDevice) unlockIOBusLocked() {
+	cmds := []string{
+		"\rO0740 2F\r\n",
+		"\rO0742 A0\r\n",
+		"\rO0744 B9\r\n",
+		"\rI0748\r\n",
+		"\rI074A\r\n",
+		"\r",
+	}
+	d.purgeLocked()
+	for _, c := range cmds {
+		_ = d.writeBytesLocked([]byte(c), 2*time.Millisecond)
+		_, _ = d.readUntilLocked(16, 40*time.Millisecond)
+	}
+	d.purgeLocked()
+}
+
+// Handshake performs the Tangdu FPGA *P# unlock (if needed), enables the CPLD IOY bus,
+// and verifies the monitor prompt.
 func (d *SerialDevice) Handshake() (string, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -189,6 +210,7 @@ func (d *SerialDevice) Handshake() (string, error) {
 	}
 	resp, _ := d.readUntilLocked(7, 180*time.Millisecond)
 	if bytes.Contains(resp, []byte(">")) {
+		d.unlockIOBusLocked()
 		return "TDX-PITE monitor ready (already unlocked)", nil
 	}
 
@@ -201,6 +223,7 @@ func (d *SerialDevice) Handshake() (string, error) {
 	}
 	resp, _ = d.readUntilLocked(7, 180*time.Millisecond)
 	if bytes.Contains(resp, []byte(">")) {
+		d.unlockIOBusLocked()
 		return "TDX-PITE monitor ready (interrupted running program)", nil
 	}
 
@@ -225,11 +248,13 @@ func (d *SerialDevice) Handshake() (string, error) {
 	if !bytes.Contains(resp, []byte(">")) {
 		return "", fmt.Errorf("no monitor response on %s (fpga=% X, resp=% X); check power or press hardware RESET", d.port, fpgaResp, resp)
 	}
-	// Match TDX-PITE.exe (0x444dfc / 0x445417): write 0x11 to monitor flag 0000:04FF.
+	// Match TDX-PITE.exe (0x444dfc / 0x445417): write 0x11 to monitor flag 0000:04FF,
+	// then run the CPLD 0740H..074AH handshake to enable IOY0..IOY3 peripherals.
 	d.purgeLocked()
 	initFlag := []byte{0x0D, '2', 0x0D, 0x00, 0x00, 0x04, 0xFF, 0x01, 0x11, 0x0D}
 	_ = d.writeBytesLocked(initFlag, 2*time.Millisecond)
 	_, _ = d.readUntilLocked(7, 150*time.Millisecond)
+	d.unlockIOBusLocked()
 	return fmt.Sprintf("TDX-PITE monitor online (fpga=% X)", fpgaResp), nil
 }
 
