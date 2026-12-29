@@ -24,6 +24,7 @@ const (
 	inputBP
 	inputGoto
 	inputPoke
+	inputMidi
 )
 
 type rightTab int
@@ -33,6 +34,7 @@ const (
 	tabMem
 	tabConsole
 	tabMatrix
+	tabPiano
 )
 
 const (
@@ -93,6 +95,12 @@ type tuiConsoleSentMsg struct {
 	err error
 }
 
+type tuiPianoAutoOffMsg struct {
+	seq uint64
+}
+
+type tuiMidiTickMsg struct{}
+
 type actionBtn struct {
 	id    string
 	label string
@@ -147,6 +155,18 @@ type tuiModel struct {
 	matrixWinCount uint64
 	inMatrixLine   bool
 	matrixLine     []byte
+
+	// PC QWERTY Piano & live MIDI streamer (pairs with SYNTH.EXE on 8086).
+	pianoActive  bool
+	pianoOct     int // base octave 2..5 (default 4 => C4..E5)
+	pianoFX      int // 0=FC Vibrato, 1=FC Octave Arp, 2=Raw
+	pianoAutoOff bool
+	pianoNote    int // -1 = silent, 36..95 = MIDI note
+	pianoSeq     uint64
+	midiTimeline *MidiTimeline
+	midiPlaying  bool
+	midiStart    time.Time
+	midiIdx      int
 
 	inMode    inputMode
 	inBuf     string
@@ -223,18 +243,24 @@ var (
 	styleInputHint = lipgloss.NewStyle().Background(lipgloss.Color("24")).Foreground(lipgloss.Color("153"))
 	styleLedOn     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196"))
 	styleLedOff    = lipgloss.NewStyle().Foreground(lipgloss.Color("238"))
+	styleKeyWhite  = lipgloss.NewStyle().Foreground(lipgloss.Color("16")).Background(lipgloss.Color("255"))
+	styleKeyBlack  = lipgloss.NewStyle().Foreground(lipgloss.Color("255")).Background(lipgloss.Color("235"))
+	styleKeyActive = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("16")).Background(lipgloss.Color("81"))
 )
 
 func newTUIModel(dev Device) tuiModel {
 	m := tuiModel{
-		dev:       dev,
-		connected: true,
-		memSeg:    DefaultLoadSeg,
-		memOff:    0,
-		diff:      map[string]bool{},
-		width:     120,
-		height:    32,
-		msg:       "就绪。S 单步, R 运行, L 装载 .exe/.bin",
+		dev:          dev,
+		connected:    true,
+		memSeg:       DefaultLoadSeg,
+		memOff:       0,
+		diff:         map[string]bool{},
+		width:        120,
+		height:       32,
+		pianoOct:     4,
+		pianoAutoOff: true,
+		pianoNote:    -1,
+		msg:          "就绪。S 单步, R 运行, L 装载 .exe/.bin",
 	}
 	m.buildButtons()
 	return m
@@ -460,7 +486,7 @@ func (m tuiModel) triggerAction(id string) (tea.Model, tea.Cmd) {
 }
 
 func (m *tuiModel) refreshCandidates() {
-	if m.inMode != inputLoad {
+	if m.inMode != inputLoad && m.inMode != inputMidi {
 		m.cands = nil
 		m.candIdx = 0
 		return
@@ -569,6 +595,9 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.running = false
 		m.runTo = false
+		m.midiPlaying = false
+		m.pianoActive = false
+		m.pianoNote = -1
 		m.connected = true
 		m.applyRegs(msg.regs)
 		m.codeMem = msg.code
@@ -666,6 +695,58 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case tuiPianoAutoOffMsg:
+		if m.running && m.pianoAutoOff && !m.midiPlaying && m.pianoSeq == msg.seq && m.pianoNote >= 0 {
+			m.pianoNote = -1
+			dev := m.dev
+			return m, func() tea.Msg {
+				err := dev.WriteConsole([]byte{' '})
+				return tuiConsoleSentMsg{n: 1, err: err}
+			}
+		}
+		return m, nil
+
+	case tuiMidiTickMsg:
+		if !m.running || !m.midiPlaying || m.midiTimeline == nil {
+			m.midiPlaying = false
+			return m, nil
+		}
+		elapsed := time.Since(m.midiStart)
+		var toSend []byte
+		for m.midiIdx < len(m.midiTimeline.Events) && m.midiTimeline.Events[m.midiIdx].At <= elapsed {
+			ev := m.midiTimeline.Events[m.midiIdx]
+			m.midiIdx++
+			if ev.Note < 0 {
+				m.pianoNote = -1
+				toSend = append(toSend, ' ')
+			} else if ev.Note >= 36 && ev.Note <= 95 {
+				m.pianoNote = ev.Note
+				toSend = append(toSend, byte(0x40+(ev.Note-36)))
+			}
+		}
+		var cmds []tea.Cmd
+		if len(toSend) > 0 {
+			dev := m.dev
+			payload := toSend
+			cmds = append(cmds, func() tea.Msg {
+				err := dev.WriteConsole(payload)
+				return tuiConsoleSentMsg{n: len(payload), err: err}
+			})
+		}
+		if m.midiIdx >= len(m.midiTimeline.Events) {
+			m.midiPlaying = false
+			m.pianoNote = -1
+			m.msg = "MIDI 播放完成。"
+			dev := m.dev
+			cmds = append(cmds, func() tea.Msg {
+				err := dev.WriteConsole([]byte{' '})
+				return tuiConsoleSentMsg{n: 1, err: err}
+			})
+			return m, tea.Batch(cmds...)
+		}
+		cmds = append(cmds, midiTickCmd())
+		return m, tea.Batch(cmds...)
+
 	case tea.MouseMsg:
 		return m.handleMouse(msg)
 
@@ -676,15 +757,24 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.tab == tabConsole && m.running && m.consoleIn {
 			return m.handleConsoleInputKey(msg)
 		}
+		if m.tab == tabPiano && m.running && m.pianoActive {
+			return m.handlePianoKey(msg)
+		}
 
-		// Drag-and-drop or multi-character file path paste opens Load prompt.
-		if (msg.Paste || len(msg.Runes) > 3) && !m.busy && !m.running {
+		// Drag-and-drop or multi-character file path paste opens Load or MIDI prompt.
+		if (msg.Paste || len(msg.Runes) > 3) && !m.busy {
 			if dropped, ok := isExistingRegularFile(string(msg.Runes)); ok {
-				m.inMode = inputLoad
-				m.inBuf = dropped
-				m.refreshCandidates()
-				m.msg = "已识别拖入文件，按 Enter 装载:"
-				return m, nil
+				if m.running && strings.HasSuffix(strings.ToLower(dropped), ".mid") {
+					m.tab = tabPiano
+					return m.startMidiStream(dropped)
+				}
+				if !m.running {
+					m.inMode = inputLoad
+					m.inBuf = dropped
+					m.refreshCandidates()
+					m.msg = "已识别拖入文件，按 Enter 装载:"
+					return m, nil
+				}
 			}
 		}
 
@@ -704,8 +794,14 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.tab = tabConsole
 		case "4":
 			m.tab = tabMatrix
+		case "5":
+			m.tab = tabPiano
+			if m.running {
+				m.pianoActive = true
+				m.msg = "弹奏模式已激活: Z~M / Q~P 弹奏, [/] 切八度, / 播MIDI, Esc 退出"
+			}
 		case "tab":
-			m.tab = (m.tab + 1) % 4
+			m.tab = (m.tab + 1) % 5
 		case "s":
 			return m.triggerAction("step")
 		case "r":
@@ -731,6 +827,16 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.consoleIn = true
 				m.consoleInBuf = ""
 				m.msg = "控制台输入模式: 输入后 Enter 发送, Esc 退出输入"
+			} else if m.tab == tabPiano && m.running {
+				m.pianoActive = true
+				m.msg = "弹奏模式已激活: Z~M / Q~P 弹奏, [/] 切八度, / 播MIDI, Esc 退出"
+			}
+		case "o", "/":
+			if m.tab == tabPiano && m.running {
+				m.inMode = inputMidi
+				m.inBuf = ""
+				m.refreshCandidates()
+				m.msg = "直播 MIDI 文件 (.mid):"
 			}
 		}
 	}
@@ -793,8 +899,8 @@ func (m tuiModel) handleScrollKey(key string) (tea.Model, tea.Cmd) {
 func (m tuiModel) tabSpans() []tabSpan {
 	innerX := outerLeftW + 1 + 2 // left outer + gap + right border/padding
 	x := innerX
-	spans := make([]tabSpan, 0, 4)
-	for t := tabCode; t <= tabMatrix; t++ {
+	spans := make([]tabSpan, 0, 5)
+	for t := tabCode; t <= tabPiano; t++ {
 		label := m.tabLabel(t)
 		w := lipgloss.Width(label) + 2 // styleTab padding (0, 1)
 		spans = append(spans, tabSpan{tab: t, x1: x, x2: x + w - 1})
@@ -811,8 +917,10 @@ func (m tuiModel) tabLabel(t rightTab) string {
 		return "2 内存"
 	case tabConsole:
 		return "3 控制台"
-	default:
+	case tabMatrix:
 		return "4 点阵"
+	default:
+		return "5 弹奏"
 	}
 }
 
@@ -852,7 +960,7 @@ func (m tuiModel) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m tuiModel) handleInputKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	isPathInput := m.inMode == inputLoad
+	isPathInput := m.inMode == inputLoad || m.inMode == inputMidi
 	switch msg.String() {
 	case "esc":
 		m.inMode = inputNone
@@ -936,7 +1044,7 @@ func (m tuiModel) submitInput() (tea.Model, tea.Cmd) {
 	val := strings.TrimSpace(m.inBuf)
 	mode := m.inMode
 
-	if mode == inputLoad {
+	if mode == inputLoad || mode == inputMidi {
 		val = cleanDroppedPath(val)
 		if val == "" && len(m.cands) > 0 {
 			val = m.cands[m.candIdx].Display
@@ -964,6 +1072,8 @@ func (m tuiModel) submitInput() (tea.Model, tea.Cmd) {
 	switch mode {
 	case inputLoad:
 		return m.startLoad(val)
+	case inputMidi:
+		return m.startMidiStream(val)
 	case inputBP:
 		seg, off, err := ParseSegOff(val, m.regs.CS)
 		if err != nil {
@@ -1290,7 +1400,7 @@ func (m tuiModel) renderLeftPanel(innerH int) string {
 
 func (m tuiModel) renderTabs() string {
 	var parts []string
-	for t := tabCode; t <= tabMatrix; t++ {
+	for t := tabCode; t <= tabPiano; t++ {
 		if m.tab == t {
 			parts = append(parts, styleTabActive.Render(m.tabLabel(t)))
 		} else {
@@ -1314,8 +1424,10 @@ func (m tuiModel) renderRightPanel(innerH int) string {
 		content = m.memLines(maxLines, maxW)
 	case tabConsole:
 		content = m.consoleLines(maxLines)
-	default:
+	case tabMatrix:
 		content = m.matrixLines(maxLines)
+	default:
+		content = m.pianoLines(maxLines)
 	}
 	fitted := normalizeLines(content, maxLines, maxW)
 	rule := styleDim.Render(strings.Repeat("-", minInt(maxW, 40)))
@@ -1509,7 +1621,7 @@ func sanitizeConsoleLine(s string) string {
 }
 
 func (m tuiModel) ghostSuffix() string {
-	if m.inMode != inputLoad || len(m.cands) == 0 {
+	if (m.inMode != inputLoad && m.inMode != inputMidi) || len(m.cands) == 0 {
 		return ""
 	}
 	cand := m.cands[m.candIdx].Display
@@ -1532,7 +1644,7 @@ func (m tuiModel) renderFooter() string {
 		typed := m.inBuf
 		ghost := m.ghostSuffix()
 		hint := "  (Enter 确认, Esc 取消)"
-		if m.inMode == inputLoad {
+		if m.inMode == inputLoad || m.inMode == inputMidi {
 			if len(m.cands) > 1 {
 				hint = fmt.Sprintf("  (Tab 补全, Up/Dn %d/%d, Enter 确认, Esc 取消)", m.candIdx+1, len(m.cands))
 			} else if len(m.cands) == 1 {
@@ -1565,12 +1677,18 @@ func (m tuiModel) renderFooter() string {
 	if strings.Contains(m.msg, "失败") || strings.Contains(m.msg, "错误") {
 		leftStyled = styleErr.Render(leftText)
 	}
-	hintText := "1/2/3/4 页签 | S 单步 R 运行 X 停止 B 断点 L 装载 Q 退出 "
+	hintText := "1/2/3/4/5 页签 | S 单步 R 运行 X 停止 B 断点 L 装载 Q 退出 "
 	if m.tab == tabConsole && m.running {
 		if m.consoleIn {
 			hintText = "控制台输入中: Enter 发送, Esc 退出输入, Ctrl+C 停止 "
 		} else {
-			hintText = "运行中: Enter/I 控制台输入, X 停止, 1/2/3/4 页签 "
+			hintText = "运行中: Enter/I 控制台输入, X 停止, 1-5 页签 "
+		}
+	} else if m.tab == tabPiano && m.running {
+		if m.pianoActive {
+			hintText = "弹奏中: Z~M/Q~P 弹奏 | [/] 八度 | -/= 音效 | / 播MIDI | Space 消音 | Esc 退出 "
+		} else {
+			hintText = "按 Enter 进入弹奏, O 播MIDI, X 停止, 1-5 页签 "
 		}
 	}
 	leftW := lipgloss.Width(leftText)
