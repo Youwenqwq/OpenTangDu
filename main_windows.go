@@ -302,8 +302,13 @@ func main() {
 		if err := dev.SetEntry(img.EntryCS, img.EntryIP); err != nil {
 			fatal(err)
 		}
-		fmt.Printf("uploaded %d bytes at %04X:0000 (verify=%v), entry set to %04X:%04X\n",
-			len(img.Data), img.BaseSeg, *verifyFlag, img.EntryCS, img.EntryIP)
+		if img.Format == "MZ" && img.InitSP != 0 {
+			if err := dev.SetStack(img.InitSS, img.InitSP); err != nil {
+				fatal(err)
+			}
+		}
+		fmt.Printf("uploaded %d bytes at %04X:0000 (verify=%v), entry=%04X:%04X, ss:sp=%04X:%04X\n",
+			len(img.Data), img.BaseSeg, *verifyFlag, img.EntryCS, img.EntryIP, img.InitSS, img.InitSP)
 		if *runFlag {
 			if err := dev.Run(); err != nil {
 				fatal(err)

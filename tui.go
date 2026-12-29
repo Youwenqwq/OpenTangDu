@@ -968,6 +968,11 @@ func (m tuiModel) startLoad(path string) (tea.Model, tea.Cmd) {
 		if err := dev.SetEntry(img.EntryCS, img.EntryIP); err != nil {
 			return tuiLoadDoneMsg{path: path, err: err}
 		}
+		if img.Format == "MZ" && img.InitSP != 0 {
+			if err := dev.SetStack(img.InitSS, img.InitSP); err != nil {
+				return tuiLoadDoneMsg{path: path, err: err}
+			}
+		}
 		r, err := dev.ReadRegs()
 		if err != nil {
 			return tuiLoadDoneMsg{path: path, err: err}

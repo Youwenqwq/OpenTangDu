@@ -283,6 +283,14 @@ func (d *SerialDevice) SetEntry(cs, ip uint16) error {
 	return d.WriteMem(0x0000, 0x047C, payload)
 }
 
+// SetStack writes SS (0000:0490) and SP (0000:0484) into the monitor's saved stack slots.
+func (d *SerialDevice) SetStack(ss, sp uint16) error {
+	if err := d.WriteMem(0x0000, 0x0490, []byte{byte(ss & 0xFF), byte(ss >> 8)}); err != nil {
+		return err
+	}
+	return d.WriteMem(0x0000, 0x0484, []byte{byte(sp & 0xFF), byte(sp >> 8)})
+}
+
 // ReadMem reads length bytes from seg:off via \r1\r (automatically chunked in 128-byte blocks).
 func (d *SerialDevice) ReadMem(seg, off uint16, length int) ([]byte, error) {
 	if length <= 0 {
