@@ -32,6 +32,7 @@ const (
 	tabCode rightTab = iota
 	tabMem
 	tabConsole
+	tabMatrix
 )
 
 const (
@@ -138,6 +139,15 @@ type tuiModel struct {
 	consoleIn    bool
 	consoleInBuf string
 
+	// Virtual 16x16 LED matrix fed by "~M<64 hex>\r\n" serial frames.
+	matrixFrame    [16]uint16
+	matrixCount    uint64
+	matrixFPS      float64
+	matrixWinStart time.Time
+	matrixWinCount uint64
+	inMatrixLine   bool
+	matrixLine     []byte
+
 	inMode    inputMode
 	inBuf     string
 	cands     []pathCandidate
@@ -211,6 +221,8 @@ var (
 	styleInput     = lipgloss.NewStyle().Background(lipgloss.Color("24")).Foreground(lipgloss.Color("255"))
 	styleGhost     = lipgloss.NewStyle().Background(lipgloss.Color("24")).Foreground(lipgloss.Color("110"))
 	styleInputHint = lipgloss.NewStyle().Background(lipgloss.Color("24")).Foreground(lipgloss.Color("153"))
+	styleLedOn     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196"))
+	styleLedOff    = lipgloss.NewStyle().Foreground(lipgloss.Color("238"))
 )
 
 func newTUIModel(dev Device) tuiModel {
@@ -288,8 +300,8 @@ func readHaltedState(dev Device, label string, memSeg, memOff uint16, visRows in
 
 func pollConsoleCmd(dev Device) tea.Cmd {
 	return func() tea.Msg {
-		time.Sleep(80 * time.Millisecond)
-		data, err := dev.ReadConsole(20 * time.Millisecond)
+		time.Sleep(25 * time.Millisecond)
+		data, err := dev.ReadConsole(15 * time.Millisecond)
 		return tuiConsoleMsg{data: data, err: err}
 	}
 }
@@ -459,11 +471,79 @@ func (m *tuiModel) refreshCandidates() {
 	}
 }
 
+func parseMatrixFrameLine(line []byte) ([16]uint16, bool) {
+	var frame [16]uint16
+	if len(line) != 66 || line[0] != '~' || line[1] != 'M' {
+		return frame, false
+	}
+	var raw [32]byte
+	if _, err := hex.Decode(raw[:], line[2:]); err != nil {
+		return frame, false
+	}
+	for r := range 16 {
+		frame[r] = binary.BigEndian.Uint16(raw[r*2:])
+	}
+	return frame, true
+}
+
 func (m *tuiModel) appendConsole(data []byte) {
 	if len(data) == 0 {
 		return
 	}
-	m.console = append(m.console, data...)
+	var plain []byte
+	for _, b := range data {
+		if !m.inMatrixLine {
+			if b == '~' {
+				m.inMatrixLine = true
+				m.matrixLine = append(m.matrixLine[:0], b)
+			} else {
+				plain = append(plain, b)
+			}
+			continue
+		}
+		if b == '\r' {
+			continue
+		}
+		if b == '\n' {
+			if frame, ok := parseMatrixFrameLine(m.matrixLine); ok {
+				m.matrixFrame = frame
+				m.matrixCount++
+				now := time.Now()
+				if m.matrixWinStart.IsZero() {
+					m.matrixWinStart = now
+					m.matrixWinCount = 1
+				} else {
+					m.matrixWinCount++
+					if elapsed := now.Sub(m.matrixWinStart); elapsed >= 500*time.Millisecond {
+						m.matrixFPS = float64(m.matrixWinCount) / elapsed.Seconds()
+						m.matrixWinStart = now
+						m.matrixWinCount = 0
+					}
+				}
+				if m.matrixCount == 1 {
+					m.tab = tabMatrix
+				}
+			} else {
+				plain = append(plain, m.matrixLine...)
+				plain = append(plain, '\n')
+			}
+			m.matrixLine = m.matrixLine[:0]
+			m.inMatrixLine = false
+			continue
+		}
+		if len(m.matrixLine) < 72 {
+			m.matrixLine = append(m.matrixLine, b)
+		} else {
+			plain = append(plain, m.matrixLine...)
+			plain = append(plain, b)
+			m.matrixLine = m.matrixLine[:0]
+			m.inMatrixLine = false
+		}
+	}
+	if len(plain) == 0 {
+		return
+	}
+	m.console = append(m.console, plain...)
 	if len(m.console) > maxConsoleLog {
 		m.console = append([]byte(nil), m.console[len(m.console)-maxConsoleLog:]...)
 	}
@@ -497,6 +577,13 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.label == "Reset" {
 			m.console = nil
 			m.conScroll = 0
+			m.matrixFrame = [16]uint16{}
+			m.matrixCount = 0
+			m.matrixFPS = 0
+			m.matrixWinStart = time.Time{}
+			m.matrixWinCount = 0
+			m.inMatrixLine = false
+			m.matrixLine = m.matrixLine[:0]
 		}
 		m.msg = fmt.Sprintf("%s 完成  CS:IP=%04X:%04X  SP=%04X", msg.label, m.regs.CS, m.regs.IP, m.regs.SP)
 		return m, nil
@@ -615,8 +702,10 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.tab = tabMem
 		case "3":
 			m.tab = tabConsole
+		case "4":
+			m.tab = tabMatrix
 		case "tab":
-			m.tab = (m.tab + 1) % 3
+			m.tab = (m.tab + 1) % 4
 		case "s":
 			return m.triggerAction("step")
 		case "r":
@@ -704,8 +793,8 @@ func (m tuiModel) handleScrollKey(key string) (tea.Model, tea.Cmd) {
 func (m tuiModel) tabSpans() []tabSpan {
 	innerX := outerLeftW + 1 + 2 // left outer + gap + right border/padding
 	x := innerX
-	spans := make([]tabSpan, 0, 3)
-	for t := tabCode; t <= tabConsole; t++ {
+	spans := make([]tabSpan, 0, 4)
+	for t := tabCode; t <= tabMatrix; t++ {
 		label := m.tabLabel(t)
 		w := lipgloss.Width(label) + 2 // styleTab padding (0, 1)
 		spans = append(spans, tabSpan{tab: t, x1: x, x2: x + w - 1})
@@ -720,8 +809,10 @@ func (m tuiModel) tabLabel(t rightTab) string {
 		return "1 代码"
 	case tabMem:
 		return "2 内存"
-	default:
+	case tabConsole:
 		return "3 控制台"
+	default:
+		return "4 点阵"
 	}
 }
 
@@ -1199,7 +1290,7 @@ func (m tuiModel) renderLeftPanel(innerH int) string {
 
 func (m tuiModel) renderTabs() string {
 	var parts []string
-	for t := tabCode; t <= tabConsole; t++ {
+	for t := tabCode; t <= tabMatrix; t++ {
 		if m.tab == t {
 			parts = append(parts, styleTabActive.Render(m.tabLabel(t)))
 		} else {
@@ -1221,13 +1312,42 @@ func (m tuiModel) renderRightPanel(innerH int) string {
 		content = m.codeLines(maxLines)
 	case tabMem:
 		content = m.memLines(maxLines, maxW)
-	default:
+	case tabConsole:
 		content = m.consoleLines(maxLines)
+	default:
+		content = m.matrixLines(maxLines)
 	}
 	fitted := normalizeLines(content, maxLines, maxW)
 	rule := styleDim.Render(strings.Repeat("-", minInt(maxW, 40)))
 	inner := m.renderTabs() + "\n" + rule + "\n" + fitted
 	return stylePanel.Width(m.rightWidthParam()).Height(innerH).Render(inner)
+}
+
+func (m tuiModel) matrixLines(maxLines int) []string {
+	status := "等待串口 ~M 帧流..."
+	if m.matrixCount > 0 {
+		status = fmt.Sprintf("帧数: %d   %.1f FPS", m.matrixCount, m.matrixFPS)
+	}
+	out := make([]string, 0, 20)
+	out = append(out, styleSection.Render("16x16 虚拟点阵")+"  "+styleDim.Render(status))
+	border := strings.Repeat("─", 33)
+	out = append(out, styleDim.Render("┌"+border+"┐"))
+	for r := range 16 {
+		row := m.matrixFrame[r]
+		var sb strings.Builder
+		sb.WriteString(styleDim.Render("│ "))
+		for c := range 16 {
+			if (row>>c)&1 != 0 {
+				sb.WriteString(styleLedOn.Render("● "))
+			} else {
+				sb.WriteString(styleLedOff.Render("· "))
+			}
+		}
+		sb.WriteString(styleDim.Render("│"))
+		out = append(out, sb.String())
+	}
+	out = append(out, styleDim.Render("└"+border+"┘"))
+	return out
 }
 
 func minInt(a, b int) int {
@@ -1445,12 +1565,12 @@ func (m tuiModel) renderFooter() string {
 	if strings.Contains(m.msg, "失败") || strings.Contains(m.msg, "错误") {
 		leftStyled = styleErr.Render(leftText)
 	}
-	hintText := "1/2/3 页签 | S 单步 R 运行 X 停止 B 断点 L 装载 Q 退出 "
+	hintText := "1/2/3/4 页签 | S 单步 R 运行 X 停止 B 断点 L 装载 Q 退出 "
 	if m.tab == tabConsole && m.running {
 		if m.consoleIn {
 			hintText = "控制台输入中: Enter 发送, Esc 退出输入, Ctrl+C 停止 "
 		} else {
-			hintText = "运行中: Enter/I 控制台输入, X 停止, 1/2/3 页签 "
+			hintText = "运行中: Enter/I 控制台输入, X 停止, 1/2/3/4 页签 "
 		}
 	}
 	leftW := lipgloss.Width(leftText)

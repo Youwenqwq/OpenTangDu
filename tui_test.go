@@ -762,3 +762,54 @@ func TestNoEmojiInUIStrings(t *testing.T) {
 		}
 	}
 }
+
+func TestTUIVirtualMatrixStream(t *testing.T) {
+	dev := newMockDevice("COM8")
+	m := newTUIModel(dev)
+	m.running = true
+
+	// Build a valid ~M frame where row 0 = 0x00FF and row 15 = 0xAA55.
+	var hexRows strings.Builder
+	hexRows.WriteString("~M")
+	for r := range 16 {
+		switch r {
+		case 0:
+			hexRows.WriteString("00FF")
+		case 15:
+			hexRows.WriteString("AA55")
+		default:
+			hexRows.WriteString("0000")
+		}
+	}
+	hexRows.WriteString("\r\n")
+	payload := "HELLO\r\n" + hexRows.String() + "WORLD\r\n"
+
+	// Feed in awkward chunks to test streaming reassembly.
+	for i := 0; i < len(payload); i += 7 {
+		end := i + 7
+		if end > len(payload) {
+			end = len(payload)
+		}
+		m.appendConsole([]byte(payload[i:end]))
+	}
+
+	if m.matrixCount != 1 {
+		t.Fatalf("matrixCount = %d, want 1", m.matrixCount)
+	}
+	if m.matrixFrame[0] != 0x00FF || m.matrixFrame[15] != 0xAA55 {
+		t.Fatalf("unexpected matrixFrame: row0=%04X row15=%04X", m.matrixFrame[0], m.matrixFrame[15])
+	}
+	if m.tab != tabMatrix {
+		t.Fatalf("expected auto-switch to tabMatrix, got %v", m.tab)
+	}
+	if strings.Contains(string(m.console), "~M") {
+		t.Fatalf("matrix frame leaked into console: %q", string(m.console))
+	}
+	if !strings.Contains(string(m.console), "HELLO") || !strings.Contains(string(m.console), "WORLD") {
+		t.Fatalf("console lost plain text: %q", string(m.console))
+	}
+	view := m.View()
+	if !strings.Contains(view, "16x16 虚拟点阵") || !strings.Contains(view, "● ") {
+		t.Fatalf("matrix view missing expected LED glyphs")
+	}
+}
