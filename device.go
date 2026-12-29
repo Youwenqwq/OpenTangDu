@@ -18,7 +18,6 @@ type Device interface {
 	Handshake() (string, error)
 	ReadRegs() (Regs, error)
 	SetEntry(cs, ip uint16) error
-	SetStack(ss, sp uint16) error
 	ReadMem(seg, off uint16, length int) ([]byte, error)
 	WriteMem(seg, off uint16, data []byte) error
 	Step() (cs, ip uint16, err error)

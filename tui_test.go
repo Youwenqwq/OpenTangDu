@@ -83,15 +83,6 @@ func (d *mockDevice) SetEntry(cs, ip uint16) error {
 	return nil
 }
 
-func (d *mockDevice) SetStack(ss, sp uint16) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.regs.SS, d.regs.SP = ss, sp
-	binary.LittleEndian.PutUint16(d.mem[0x0490:], ss)
-	binary.LittleEndian.PutUint16(d.mem[0x0484:], sp)
-	return nil
-}
-
 func (d *mockDevice) ReadMem(seg, off uint16, length int) ([]byte, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
