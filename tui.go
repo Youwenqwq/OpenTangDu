@@ -158,6 +158,7 @@ type tuiModel struct {
 
 	// PC QWERTY Piano & live MIDI streamer (pairs with SYNTH.EXE on 8086).
 	pianoActive  bool
+	pianoLayout  int // 0=DAW 2-oct, 1=Jianpu 3x7 (Genshin), 2=VirtualPiano 36-key
 	pianoOct     int // base octave 2..5 (default 4 => C4..E5)
 	pianoFX      int // 0=FC Vibrato, 1=FC Octave Arp, 2=Raw
 	pianoAutoOff bool
@@ -1686,7 +1687,7 @@ func (m tuiModel) renderFooter() string {
 		}
 	} else if m.tab == tabPiano && m.running {
 		if m.pianoActive {
-			hintText = "弹奏中: Z~M/Q~P 弹奏 | [/] 八度 | -/= 音效 | / 播MIDI | Space 消音 | Esc 退出 "
+			hintText = "弹奏中: \\ 切布局 | [/] 八度 | -/= 音效 | / 播MIDI | Space 消音 | Esc 退出 "
 		} else {
 			hintText = "按 Enter 进入弹奏, O 播MIDI, X 停止, 1-5 页签 "
 		}

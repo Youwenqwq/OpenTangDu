@@ -53,3 +53,29 @@ func TestTUIPianoKeySendsNoteByte(t *testing.T) {
 		t.Fatalf("piano view missing expected header/note")
 	}
 }
+
+func TestPianoMultipleLayouts(t *testing.T) {
+	// Jianpu 3x7: 'a' = C4 (60), 'A' (Shift) = C#4 (61), 'q' = C5 (72), 'z' = C3 (48)
+	if n, ok := lookupPianoNote(layoutJianpu, 4, "a"); !ok || n != 60 {
+		t.Fatalf("jianpu 'a' = (%d,%v), want (60,true)", n, ok)
+	}
+	if n, ok := lookupPianoNote(layoutJianpu, 4, "A"); !ok || n != 61 {
+		t.Fatalf("jianpu 'A' = (%d,%v), want (61,true)", n, ok)
+	}
+	if n, ok := lookupPianoNote(layoutJianpu, 4, "q"); !ok || n != 72 {
+		t.Fatalf("jianpu 'q' = (%d,%v), want (72,true)", n, ok)
+	}
+	if n, ok := lookupPianoNote(layoutJianpu, 4, "z"); !ok || n != 48 {
+		t.Fatalf("jianpu 'z' = (%d,%v), want (48,true)", n, ok)
+	}
+	// VirtualPiano: '1' = C2 (36), '!' = C#2 (37), '8' = C3 (48)
+	if n, ok := lookupPianoNote(layoutVirtualPiano, 4, "1"); !ok || n != 36 {
+		t.Fatalf("vp '1' = (%d,%v), want (36,true)", n, ok)
+	}
+	if n, ok := lookupPianoNote(layoutVirtualPiano, 4, "!"); !ok || n != 37 {
+		t.Fatalf("vp '!' = (%d,%v), want (37,true)", n, ok)
+	}
+	if n, ok := lookupPianoNote(layoutVirtualPiano, 4, "8"); !ok || n != 48 {
+		t.Fatalf("vp '8' = (%d,%v), want (48,true)", n, ok)
+	}
+}
