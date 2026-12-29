@@ -369,8 +369,8 @@ func (d *SerialDevice) Step() (uint16, uint16, error) {
 		return 0, 0, err
 	}
 	if len(raw) >= 4 {
-		ip := binary.BigEndian.Uint16(raw[0:2])
-		cs := binary.BigEndian.Uint16(raw[2:4])
+		cs := binary.BigEndian.Uint16(raw[0:2])
+		ip := binary.BigEndian.Uint16(raw[2:4])
 		return cs, ip, nil
 	}
 	// Fallback: read registers directly
