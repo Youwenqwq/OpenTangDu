@@ -66,4 +66,4 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o opencma.exe .
 ## 免责声明与许可证
 
 - 本项目为独立开源实现，与西安唐都科教仪器公司无任何官方关联，仓库中不包含任何原厂二进制、固件或受版权保护的资源。
-- 本项目采用 [MITNC-1.0](LICENSE)（MIT + NO CLAUDE License）。
+- 本项目采用 [MITNC-1.0](../LICENSE)（MIT + NO CLAUDE License）。

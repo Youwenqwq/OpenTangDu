@@ -1,0 +1,463 @@
+; SYNTH.ASM - Real-time PC Keyboard & MIDI Receiver for TDX-PITE 8086
+; Hardware:
+;   IOY0 (0600H): 16x16 Physical LED Matrix (74LS273 I/O Unit) - Scrolling Piano Roll
+;   IOY1 (0640H): 8255 (PB=7-seg octave display, PC=digit select)
+;   IOY3 (06C0H): 8254 (Counter 0 = Audio @ 1.8432MHz, Counter 1 = 400Hz ISR7)
+;
+; 1-Byte Printable ASCII Protocol (received via TDX monitor INT 21h / AH=08h):
+;   0x40..0x7B ('@'..'{'): Play MIDI note 36..95 (C2..B6, 60 notes)
+;   0x20 (' ')           : Silence / Note Off
+;   0x30..0x32 ('0'..'2'): FX_MODE (0=FC Vibrato, 1=FC Octave Arp, 2=Raw Square)
+;   0x21 ('!')           : Clear matrix & silence
+
+PORT_LED  EQU 0600H
+PORT_PB   EQU 0642H
+PORT_PC   EQU 0644H
+PORT_CTL  EQU 0646H
+PORT_T0   EQU 06C0H
+PORT_T1   EQU 06C2H
+PORT_TCTL EQU 06C6H
+PIC_CMD   EQU 20H
+PIC_MASK  EQU 21H
+VEC7      EQU 003CH
+
+SSTACK SEGMENT STACK
+    DW 256 DUP (?)
+SSTACK ENDS
+
+DATA SEGMENT
+; 60 chromatic divisors for C2 (MIDI 36) .. B6 (MIDI 95) @ 1,843,200 Hz
+SYNTH_DIV LABEL WORD
+    ; Octave 2: C2..B2
+    DW 28180,26598,25106,23697,22367,21112,19927,18808,17753,16756,15816,14928
+    ; Octave 3: C3..B3
+    DW 14090,13299,12553,11848,11183,10556, 9963, 9404, 8876, 8378, 7908, 7464
+    ; Octave 4: C4..B4
+    DW  7045, 6650, 6276, 5924, 5592, 5278, 4982, 4702, 4438, 4189, 3954, 3732
+    ; Octave 5: C5..B5
+    DW  3523, 3325, 3138, 2962, 2796, 2639, 2491, 2351, 2219, 2095, 1977, 1866
+    ; Octave 6: C6..B6
+    DW  1761, 1662, 1569, 1481, 1398, 1319, 1245, 1176, 1110, 1047,  988,  933
+
+SEG_TAB     DB 3FH,06H,5BH,4FH,66H,6DH,7DH,07H,7FH,6FH
+FRAME_BUF   DW 16 DUP (0)
+OLD7_OFF    DW 0
+OLD7_SEG    DW 0
+OLD_MASK    DB 0
+
+CURRENT_DIV DW 0
+LAST_DIV    DW 0
+TONE_ACTIVE DB 0
+FX_MODE     DB 0
+NOTE_AGE    DW 0
+CUR_OCT     DB 4
+DOT_ROW     DB 0
+TICK_DIV4   DB 0
+DATA ENDS
+
+CODE SEGMENT
+ASSUME CS:CODE, DS:DATA, SS:SSTACK
+
+START:
+    CLI
+    MOV AX,SSTACK
+    MOV SS,AX
+    MOV SP,0200H
+    MOV AX,DATA
+    MOV DS,AX
+    CLD
+
+    IN AL,PIC_MASK
+    MOV OLD_MASK,AL
+    OR AL,080H
+    OUT PIC_MASK,AL
+
+    ; 8255: PA/PB/PC-low out
+    MOV DX,PORT_CTL
+    MOV AL,88H
+    OUT DX,AL
+    MOV DX,PORT_PC
+    MOV AL,0EH
+    OUT DX,AL
+    MOV DX,PORT_PB
+    MOV AL,66H          ; '4' default octave
+    OUT DX,AL
+    MOV DX,PORT_LED
+    MOV AL,80H
+    OUT DX,AL
+
+    CALL SILENCE
+    CALL CLEAR_MATRIX
+    CALL IRQ7_INSTALL
+
+    ; Print tiny ready banner
+    MOV DL,'S'
+    MOV AH,02H
+    INT 21H
+    MOV DL,'Y'
+    MOV AH,02H
+    INT 21H
+    MOV DL,'N'
+    MOV AH,02H
+    INT 21H
+    MOV DL,'T'
+    MOV AH,02H
+    INT 21H
+    MOV DL,'H'
+    MOV AH,02H
+    INT 21H
+    MOV DL,13
+    MOV AH,02H
+    INT 21H
+    MOV DL,10
+    MOV AH,02H
+    INT 21H
+
+MAIN_LOOP:
+    MOV AH,08H
+    INT 21H             ; blocking 1-byte read (no echo); ISR7 scans LED & FX at 400Hz!
+    CALL HANDLE_CMD
+    JMP MAIN_LOOP
+
+HANDLE_CMD PROC NEAR
+    CMP AL,' '
+    JNE HC_NOT_MUTE
+    CLI
+    MOV CURRENT_DIV,0
+    MOV NOTE_AGE,0
+    CALL SILENCE
+    STI
+    RET
+HC_NOT_MUTE:
+    CMP AL,'!'
+    JNE HC_NOT_CLR
+    CLI
+    MOV CURRENT_DIV,0
+    MOV NOTE_AGE,0
+    CALL SILENCE
+    CALL CLEAR_MATRIX
+    STI
+    RET
+HC_NOT_CLR:
+    CMP AL,'0'
+    JB HC_RET
+    CMP AL,'2'
+    JA HC_TRY_NOTE
+    SUB AL,'0'
+    MOV FX_MODE,AL
+HC_RET:
+    RET
+HC_TRY_NOTE:
+    CMP AL,40H
+    JB HC_RET
+    CMP AL,7BH
+    JA HC_RET
+
+    ; Play note_idx = AL - 40H (0..59)
+    SUB AL,40H
+    PUSH AX
+    XOR AH,AH
+    MOV BL,12
+    DIV BL              ; AL = 0..4, AH = semitone 0..11
+    ADD AL,2
+    MOV CUR_OCT,AL
+    XOR BX,BX
+    MOV BL,AL
+    MOV AL,SEG_TAB[BX]
+    OR AL,80H           ; decimal point lit
+    MOV DX,PORT_PB
+    OUT DX,AL
+
+    POP AX
+    PUSH AX
+    SHR AL,1
+    SHR AL,1
+    CMP AL,15
+    JBE HC_ROW_OK
+    MOV AL,15
+HC_ROW_OK:
+    MOV AH,15
+    SUB AH,AL           ; AH = target row 0..15
+    CALL SCROLL_PLOT
+
+    POP AX
+    XOR AH,AH
+    SHL AX,1
+    MOV BX,AX
+    MOV AX,SYNTH_DIV[BX]
+    CLI
+    MOV CURRENT_DIV,AX
+    MOV NOTE_AGE,0
+    CMP FX_MODE,2
+    JE HC_RAW
+    MOV BX,AX
+    SHR BX,1
+    SHR BX,1
+    SHR BX,1
+    SHR BX,1
+    SHR BX,1
+    SUB AX,BX
+HC_RAW:
+    CALL SET_TONE
+    STI
+    RET
+HANDLE_CMD ENDP
+
+; Shift all 16 rows left by 1 column (SHR 1 since bit 0=left, bit 15=right)
+; and light column 15 (8000H) on row AH (plus row AH+1 if < 16 for thickness).
+SCROLL_PLOT PROC NEAR
+    PUSH BX
+    PUSH CX
+    XOR BX,BX
+    MOV CX,16
+SP_LOOP:
+    SHR WORD PTR FRAME_BUF[BX],1
+    ADD BX,2
+    LOOP SP_LOOP
+    XOR BX,BX
+    MOV BL,AH
+    SHL BX,1
+    OR WORD PTR FRAME_BUF[BX],8000H
+    POP CX
+    POP BX
+    RET
+SCROLL_PLOT ENDP
+
+CLEAR_MATRIX PROC NEAR
+    PUSH BX
+    PUSH CX
+    XOR BX,BX
+    MOV CX,16
+CM_LOOP:
+    MOV WORD PTR FRAME_BUF[BX],0
+    ADD BX,2
+    LOOP CM_LOOP
+    POP CX
+    POP BX
+    RET
+CLEAR_MATRIX ENDP
+
+; Install 400Hz ISR7 (8254 Counter 1 = 46 -> 18432/46 = 400.7 Hz).
+IRQ7_INSTALL PROC NEAR
+    PUSHF
+    CLI
+    PUSH AX
+    PUSH ES
+    XOR AX,AX
+    MOV ES,AX
+    MOV AX,ES:[VEC7]
+    MOV OLD7_OFF,AX
+    MOV AX,ES:[VEC7+2]
+    MOV OLD7_SEG,AX
+    MOV AX,OFFSET ISR7
+    MOV ES:[VEC7],AX
+    MOV AX,CS
+    MOV ES:[VEC7+2],AX
+    MOV DX,PORT_TCTL
+    MOV AL,74H
+    OUT DX,AL
+    MOV DX,PORT_T1
+    MOV AL,46
+    OUT DX,AL
+    XOR AL,AL
+    OUT DX,AL
+    MOV AL,OLD_MASK
+    AND AL,07FH
+    OUT PIC_MASK,AL
+    POP ES
+    POP AX
+    POPF
+    STI
+    RET
+IRQ7_INSTALL ENDP
+
+ISR7:
+    PUSH AX
+    PUSH BX
+    PUSH CX
+    PUSH DX
+    PUSH SI
+    PUSH DS
+    MOV AX,DATA
+    MOV DS,AX
+    ; Check PIC ISR bit 7 to ignore spurious IRQ7
+    MOV AL,0BH
+    OUT PIC_CMD,AL
+    IN AL,PIC_CMD
+    TEST AL,80H
+    JZ I7_SPURIOUS
+
+    ; Scan 2 rows of 16x16 matrix on 0600H (400Hz * 2 / 16 = 50Hz!)
+    CALL SCAN_ONE_ROW
+    CALL SCAN_ONE_ROW
+
+    ; Divide 400Hz by 4 -> 100Hz FC Chiptune FX modulation
+    INC TICK_DIV4
+    CMP TICK_DIV4,4
+    JB I7_EOI
+    MOV TICK_DIV4,0
+    CALL UPDATE_FX
+
+I7_EOI:
+    MOV AL,20H
+    OUT PIC_CMD,AL
+I7_SPURIOUS:
+    MOV AL,0AH
+    OUT PIC_CMD,AL
+    POP DS
+    POP SI
+    POP DX
+    POP CX
+    POP BX
+    POP AX
+    IRET
+
+SCAN_ONE_ROW PROC NEAR
+    XOR BX,BX
+    MOV BL,DOT_ROW
+    SHL BX,1
+    MOV SI,FRAME_BUF[BX]
+    MOV AH,DOT_ROW
+    MOV DX,PORT_LED
+    MOV BL,AH
+    OR  BL,80H
+    MOV BH,AH
+    OR  BH,90H
+    MOV CX,16
+SOR_BIT:
+    SHR SI,1
+    MOV AL,BL
+    JNC SOR_0
+    MOV AL,BH
+SOR_0:
+    OUT DX,AL
+    OR  AL,20H
+    OUT DX,AL
+    LOOP SOR_BIT
+    MOV AL,AH
+    OR  AL,40H
+    OUT DX,AL
+    MOV CX,24
+SOR_WAIT:
+    LOOP SOR_WAIT
+    INC DOT_ROW
+    AND DOT_ROW,0FH
+    RET
+SCAN_ONE_ROW ENDP
+
+SET_TONE PROC NEAR
+    OR AX,AX
+    JNZ ST_NZ
+    CALL SILENCE
+    RET
+ST_NZ:
+    CMP TONE_ACTIVE,0
+    JE ST_INIT
+    CMP AX,LAST_DIV
+    JE ST_DONE
+    JMP ST_LOAD
+ST_INIT:
+    PUSH AX
+    MOV DX,PORT_TCTL
+    MOV AL,36H
+    OUT DX,AL
+    POP AX
+    MOV TONE_ACTIVE,1
+ST_LOAD:
+    MOV LAST_DIV,AX
+    MOV DX,PORT_T0
+    OUT DX,AL
+    MOV AL,AH
+    OUT DX,AL
+ST_DONE:
+    RET
+SET_TONE ENDP
+
+SILENCE PROC NEAR
+    PUSH AX
+    MOV DX,PORT_TCTL
+    MOV AL,30H
+    OUT DX,AL
+    MOV TONE_ACTIVE,0
+    MOV LAST_DIV,0
+    POP AX
+    RET
+SILENCE ENDP
+
+UPDATE_FX PROC NEAR
+    MOV AX,CURRENT_DIV
+    OR AX,AX
+    JNZ UFX_ON
+    MOV NOTE_AGE,0
+    RET
+UFX_ON:
+    CMP NOTE_AGE,0FFFFH
+    JE UFX_OK
+    INC NOTE_AGE
+UFX_OK:
+    CMP FX_MODE,2
+    JNE UFX_MOD
+    CALL SET_TONE
+    RET
+UFX_MOD:
+    CMP FX_MODE,1
+    JNE UFX_VIB
+    MOV BX,NOTE_AGE
+    SHR BX,1
+UFX_M3:
+    CMP BX,3
+    JB UFX_ARP
+    SUB BX,3
+    JMP UFX_M3
+UFX_ARP:
+    CMP BX,1
+    JNE UFX_VIB
+    SHR AX,1
+UFX_VIB:
+    MOV BX,NOTE_AGE
+    CMP BX,12
+    JB UFX_OUT
+    SUB BX,12
+    SHR BX,1
+    AND BX,7
+    MOV DX,AX
+    SHR DX,1
+    SHR DX,1
+    SHR DX,1
+    SHR DX,1
+    SHR DX,1
+    SHR DX,1
+    SHR DX,1
+    CMP BX,1
+    JE UFX_A1
+    CMP BX,2
+    JE UFX_A2
+    CMP BX,3
+    JE UFX_A1
+    CMP BX,5
+    JE UFX_S1
+    CMP BX,6
+    JE UFX_S2
+    CMP BX,7
+    JE UFX_S1
+    JMP UFX_OUT
+UFX_A1:
+    ADD AX,DX
+    JMP UFX_OUT
+UFX_A2:
+    ADD AX,DX
+    ADD AX,DX
+    JMP UFX_OUT
+UFX_S1:
+    SUB AX,DX
+    JMP UFX_OUT
+UFX_S2:
+    SUB AX,DX
+    SUB AX,DX
+UFX_OUT:
+    CALL SET_TONE
+    RET
+UPDATE_FX ENDP
+
+CODE ENDS
+END START
