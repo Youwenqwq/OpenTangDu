@@ -209,6 +209,31 @@ func (d *SerialDevice) Handshake() (string, error) {
 	return fmt.Sprintf("TDX-PITE monitor online (fpga=% X)", fpgaResp), nil
 }
 
+func (d *SerialDevice) readAfterMarkerLocked(marker []byte, payloadLen int, timeout time.Duration) ([]byte, error) {
+	deadline := time.Now().Add(timeout)
+	var out []byte
+	for time.Now().Before(deadline) {
+		chunk, err := d.readAvailableLocked()
+		if err != nil {
+			return nil, err
+		}
+		if len(chunk) > 0 {
+			out = append(out, chunk...)
+			if idx := bytes.Index(out, marker); idx >= 0 {
+				after := out[idx+len(marker):]
+				if len(after) >= payloadLen {
+					return after[:payloadLen], nil
+				}
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if idx := bytes.Index(out, marker); idx >= 0 {
+		return out[idx+len(marker):], nil
+	}
+	return out, nil
+}
+
 // ReadRegs queries all 14 8086 CPU registers via \r3\r.
 func (d *SerialDevice) ReadRegs() (Regs, error) {
 	d.mu.Lock()
@@ -218,13 +243,9 @@ func (d *SerialDevice) ReadRegs() (Regs, error) {
 	if err := d.writeBytesLocked([]byte{0x0D, '3', 0x0D}, 2*time.Millisecond); err != nil {
 		return Regs{}, err
 	}
-	raw, err := d.readUntilLocked(35, 350*time.Millisecond)
+	raw, err := d.readAfterMarkerLocked([]byte("3\r\n>"), 28, 500*time.Millisecond)
 	if err != nil {
 		return Regs{}, err
-	}
-	// Strip echo up through "3\r\n>"
-	if idx := bytes.Index(raw, []byte("3\r\n>")); idx >= 0 {
-		raw = raw[idx+4:]
 	}
 	return ParseRegs28(raw)
 }
@@ -268,12 +289,9 @@ func (d *SerialDevice) ReadMem(seg, off uint16, length int) ([]byte, error) {
 		if err := d.writeBytesLocked(cmd, 2*time.Millisecond); err != nil {
 			return nil, err
 		}
-		raw, err := d.readUntilLocked(7+n, 450*time.Millisecond)
+		raw, err := d.readAfterMarkerLocked([]byte("1\r\n>"), n, 600*time.Millisecond)
 		if err != nil {
 			return nil, err
-		}
-		if idx := bytes.Index(raw, []byte("1\r\n>")); idx >= 0 {
-			raw = raw[idx+4:]
 		}
 		if len(raw) < n {
 			return nil, fmt.Errorf("short ReadMem at %04X:%04X: got %d bytes, want %d", cSeg, cOff, len(raw), n)
@@ -311,7 +329,10 @@ func (d *SerialDevice) WriteMem(seg, off uint16, data []byte) error {
 			byte(len(chunk)),
 		)
 		cmd = append(cmd, chunk...)
-		if err := d.writeBytesLocked(cmd, 1*time.Millisecond); err != nil {
+		if err := d.writeBytesLocked(cmd[:8], 1*time.Millisecond); err != nil {
+			return err
+		}
+		if err := d.writeBytesLocked(cmd[8:], 0); err != nil {
 			return err
 		}
 		resp, err := d.readUntilLocked(7, 300*time.Millisecond)
@@ -333,15 +354,16 @@ func (d *SerialDevice) Step() (uint16, uint16, error) {
 		d.mu.Unlock()
 		return 0, 0, err
 	}
-	raw, err := d.readUntilLocked(18, 400*time.Millisecond)
+	raw, err := d.readAfterMarkerLocked([]byte{0xC1}, 4, 500*time.Millisecond)
+	// Drain trailing "\r\n>" prompt so the next command sees a clean buffer.
+	_, _ = d.readUntilLocked(3, 40*time.Millisecond)
 	d.mu.Unlock()
 	if err != nil {
 		return 0, 0, err
 	}
-	// Response normally contains 0xC1 followed by IP_hi, IP_lo, CS_hi, CS_lo
-	if idx := bytes.IndexByte(raw, 0xC1); idx >= 0 && idx+5 <= len(raw) {
-		ip := binary.BigEndian.Uint16(raw[idx+1 : idx+3])
-		cs := binary.BigEndian.Uint16(raw[idx+3 : idx+5])
+	if len(raw) >= 4 {
+		ip := binary.BigEndian.Uint16(raw[0:2])
+		cs := binary.BigEndian.Uint16(raw[2:4])
 		return cs, ip, nil
 	}
 	// Fallback: read registers directly

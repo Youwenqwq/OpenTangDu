@@ -79,14 +79,14 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o opentdxpite.exe .
 .\opentdxpite.exe -command stop
 .\opentdxpite.exe -command bp -addr 0200:0012
 
-# 装载 .exe 或 .bin（-seg 为十六进制装载段，默认 0200；-verify 默认 true；-run 装载后立即运行）
+# 装载 .exe 或 .bin（-seg 为十六进制装载段，默认 0800；-verify 默认 true；-run 装载后立即运行）
 .\opentdxpite.exe -command load -file .\hello.exe
-.\opentdxpite.exe -command load -file .\prog.bin -seg 0200 -verify=true -run=true
+.\opentdxpite.exe -command load -file .\prog.bin -seg 0800 -verify=true -run=true
 
-# 内存读写与反汇编（地址均为十六进制 SSSS:OOOO，-addr 省略时默认 0200:0000）
-.\opentdxpite.exe -command read-mem -addr 0200:0000 -len 128
-.\opentdxpite.exe -command write-mem -addr 0200:0100 -data "B8 34 12"
-.\opentdxpite.exe -command disasm -addr 0200:0000 -count 16
+# 内存读写与反汇编（地址均为十六进制 SSSS:OOOO，-addr 省略时默认 0800:0000）
+.\opentdxpite.exe -command read-mem -addr 0800:0000 -len 128
+.\opentdxpite.exe -command write-mem -addr 0800:0100 -data "B8 34 12"
+.\opentdxpite.exe -command disasm -addr 0800:0000 -count 16
 
 # 软复位监控程序
 .\opentdxpite.exe -command reset
@@ -96,7 +96,7 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o opentdxpite.exe .
 
 ## 装载地址说明
 
-- `.bin` 从 `-seg:0000` 开始写入（默认 `0200:0000`，线性地址 `0x02000`，即原厂默认装载偏移，避开中断向量表和监控工作区）。
+- `.bin` 从 `-seg:0000` 开始写入（默认 `0800:0000`，线性地址 `0x08000`，避开中断向量表、监控工作区及 `0000:7FFC` 监控栈）。
 - `.exe` 按 MZ 文件头计算装载段与重定位项，入口设为 `EntryCS:EntryIP`；装载完成后通过写入 `0000:047C` 入口槽设置监控器下次 `G` / `T` / `B` 的起点。
 
 ## 免责声明与许可证

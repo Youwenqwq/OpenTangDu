@@ -135,7 +135,7 @@ func main() {
 	lenFlag := flag.Int("len", 128, "byte count for read-mem")
 	dataFlag := flag.String("data", "", "hex bytes to write for write-mem (e.g. \"B8 34 12\")")
 	fileFlag := flag.String("file", "", "path to .exe or .bin for load")
-	segFlag := flag.String("seg", "0200", "hex base segment for loading .bin (default 0200)")
+	segFlag := flag.String("seg", fmt.Sprintf("%04X", DefaultLoadSeg), "hex base segment for loading .exe/.bin (default 0800)")
 	verifyFlag := flag.Bool("verify", true, "read back and verify memory after load")
 	runFlag := flag.Bool("run", false, "start running immediately after load")
 	flag.Parse()

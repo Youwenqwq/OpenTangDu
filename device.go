@@ -7,9 +7,10 @@ import (
 	"time"
 )
 
-// DefaultLoadSeg is the default paragraph base segment (0200:0000 = linear 0x02000),
-// matching TDX-PITE's default 0000:2000 load offset safely above the IVT and monitor RAM.
-const DefaultLoadSeg uint16 = 0x0200
+// DefaultLoadSeg is the default paragraph base segment (0800:0000 = linear 0x08000),
+// placed strictly above the IVT (0000:0000..03FF), monitor RAM (0000:0400..04FF),
+// and the monitor's default stack (0000:7FFC), avoiding stack corruption on large >24KB .exe images.
+const DefaultLoadSeg uint16 = 0x0800
 
 // Device abstracts the TDX-PITE 8086 serial monitor protocol.
 type Device interface {

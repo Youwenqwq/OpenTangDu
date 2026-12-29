@@ -383,7 +383,7 @@ func TestTUIHeaderBadgesTabsAndGeometry(t *testing.T) {
 	// Tab keys.
 	nm, _ := m.Update(keyRunes("2"))
 	m = nm.(tuiModel)
-	if m.tab != tabMem || !strings.Contains(m.View(), "MEM 0200:0000") {
+	if m.tab != tabMem || !strings.Contains(m.View(), fmt.Sprintf("MEM %04X:0000", DefaultLoadSeg)) {
 		t.Fatalf("key 2 did not switch to memory tab")
 	}
 	nm, _ = m.Update(keyRunes("3"))
@@ -716,8 +716,9 @@ func TestTUILoadBinAndTabCompletion(t *testing.T) {
 		t.Fatalf("loaded bytes in mock memory = % X, want % X", got, prog)
 	}
 	entry := fmt.Sprintf("%04X:%04X", m.regs.CS, m.regs.IP)
-	if entry != "0200:0000" {
-		t.Fatalf("expected entry 0200:0000 for raw bin, got %s", entry)
+	wantEntry := fmt.Sprintf("%04X:0000", DefaultLoadSeg)
+	if entry != wantEntry {
+		t.Fatalf("expected entry %s for raw bin, got %s", wantEntry, entry)
 	}
 }
 
