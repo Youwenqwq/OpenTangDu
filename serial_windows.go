@@ -192,6 +192,18 @@ func (d *SerialDevice) Handshake() (string, error) {
 		return "TDX-PITE monitor ready (already unlocked)", nil
 	}
 
+	// 1b. If a user program is currently running, send Ctrl-C (3x) to return to monitor.
+	_ = d.writeBytesLocked([]byte{0x03, 0x03, 0x03}, 20*time.Millisecond)
+	_, _ = d.readUntilLocked(3, 180*time.Millisecond)
+	d.purgeLocked()
+	if err := d.writeBytesLocked([]byte{0x0D, '8', 0x0D}, 2*time.Millisecond); err != nil {
+		return "", err
+	}
+	resp, _ = d.readUntilLocked(7, 180*time.Millisecond)
+	if bytes.Contains(resp, []byte(">")) {
+		return "TDX-PITE monitor ready (interrupted running program)", nil
+	}
+
 	// 2. Send FPGA unlock sequence: *P# + 3 bytes
 	d.purgeLocked()
 	if err := d.writeBytesLocked([]byte{'*', 'P', '#', 0x12, 0x34, 0x56}, 10*time.Millisecond); err != nil {
@@ -213,6 +225,11 @@ func (d *SerialDevice) Handshake() (string, error) {
 	if !bytes.Contains(resp, []byte(">")) {
 		return "", fmt.Errorf("no monitor response on %s (fpga=% X, resp=% X); check power or press hardware RESET", d.port, fpgaResp, resp)
 	}
+	// Match TDX-PITE.exe (0x444dfc / 0x445417): write 0x11 to monitor flag 0000:04FF.
+	d.purgeLocked()
+	initFlag := []byte{0x0D, '2', 0x0D, 0x00, 0x00, 0x04, 0xFF, 0x01, 0x11, 0x0D}
+	_ = d.writeBytesLocked(initFlag, 2*time.Millisecond)
+	_, _ = d.readUntilLocked(7, 150*time.Millisecond)
 	return fmt.Sprintf("TDX-PITE monitor online (fpga=% X)", fpgaResp), nil
 }
 
