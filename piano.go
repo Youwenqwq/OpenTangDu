@@ -180,10 +180,10 @@ func (m tuiModel) handlePianoKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.pianoActive = false
 		m.midiPlaying = false
 		m.pianoNote = -1
-		m.msg = "已退出演奏模式 (Enter 重新进入, 1-5 切换页签)。"
+		m.msg = "已退出演奏模式并通知实验箱返回主菜单 (Enter 重新进入, 1-5 切换页签)。"
 		dev := m.dev
 		return m, func() tea.Msg {
-			err := dev.WriteConsole([]byte{' '})
+			err := dev.WriteConsole([]byte{'~'})
 			return tuiConsoleSentMsg{n: 1, err: err}
 		}
 	case " ":
